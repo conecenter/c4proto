@@ -290,8 +290,9 @@ def get_step_handlers(env, deploy_context, get_dir, main_q: TaskQ): return {
     "queue": lambda *args: None,
     "snapshot_copy": lambda opt: sn.snapshot_copy(env, kafka_addr(0), opt["from"], opt["to"]),
     "snapshot_make": lambda opt: sn.snapshot_make(deploy_context, opt),
-    "incident_copy": lambda opt: inc.incident_copy(deploy_context, opt),
-    "incident_purge": lambda opt: inc.incident_purge(opt),
+    "incident_copy_replay": lambda opt: inc.incident_copy_replay(env, opt),
+    "incident_copy_dig": lambda opt: inc.incident_copy_dig(env, opt),
+    "incident_purge": lambda opt: inc.incident_purge(env, opt),
     "injection_make": lambda opt: sn.injection_make(
         deploy_context, get_dir(opt["from"]), opt.get("substitute", []), opt["to"]
     ),

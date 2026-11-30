@@ -32,6 +32,8 @@ object TxGroup {
   def bucketPostfix: String = "txg"
   def splitter: String = "-"
   // all tx groups live in one logs bucket (may be named differently per storage), under "<txLogName>.txg/"
+  // in practice the name is the same everywhere (cio relies on it, see micro/cio/incidents.py);
+  // the env also marks the bucket for S3Manager to route it to the logs storage (C4S3_LOGS_CONF_DIR)
   def logsBucketEnvKey: String = "C4S3_LOGS_BUCKET"
   def dir(txLogName: String): String = s"$txLogName.$bucketPostfix/"
 }

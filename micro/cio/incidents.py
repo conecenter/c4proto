@@ -1,21 +1,21 @@
-# incident copy: snapshot + txg (+ c4dig) from a live prefix to c4inc/<prefix> on any cluster, for replay
+# incident copy: snapshot + txg, and c4dig files, from a live prefix to c4inc/<prefix> on any cluster, for replay
 # layout on target (ExtractTx works with C4REPLAY_TOPIC_PREFIX=c4inc/<prefix> as is):
 #   def/c4inc/<prefix>.snapshots/<snapshot>
 #   logs/<logs_bucket>/c4inc/<prefix>.txg/<from>-<to>
 #   logs/<logs_bucket>/c4inc/<prefix>.dig/pod/<pod>/<file>
 # all target paths are built only by inc_paths -- nothing outside c4inc can be written or removed
+# bucket names: C4S3_LOGS_BUCKET, C4DIG_BUCKET from cio env -- same name on all clusters
 
 import json
 import re
 import subprocess
 from datetime import datetime, timezone
 
-from util import run, run_no_die, Popen, never, never_if, one, log, debug_args
-from cluster import get_kubectl, s3init, get_pods_json, get_env_values_from_pods
-from snapshots import with_kube_contexts, snapshot_prefix_resolve
+from util import run, run_no_die, Popen, never, never_if, log, debug_args
+from cluster import get_kubectl, s3init
 
 INC_BUCKET = "c4inc"
-LIVE_PREFIX_RE = r'[a-z]{2}-[a-z\d]+-[a-z]+-[a-z]+(\.\d)?'  # same as with_kube_contexts
+LIVE_PREFIX_RE = r'[a-z]{2}-[a-z\d]+-[a-z]+-[a-z]+(\.\d)?'  # same as snapshots.with_kube_contexts
 SNAPSHOT_RE = r'[0-9a-f]{16}-.+'
 TXG_RE = r'([0-9a-f]{16})-([0-9a-f]{16})'
 DIG_RE = r'\d+\.(\d{8}-\d{6})\..+'
@@ -61,51 +61,47 @@ def copy_missing(fr_mc, fr_dir, items, to_mc, to_dir):
         else: mc_copy(fr_mc, f"{fr_dir}{key}", to_mc, f"{to_dir}{key}", size)
 
 
-def env_value(kc, key, explicit):
-    return explicit or one(*get_env_values_from_pods(key, get_pods_json(kc, ())))
-
-
-def select_snapshot(snapshots, start_time, explicit):
+def select_snapshot(snapshots, time_from, explicit):
     names = sorted(
-        k for k, _, m in snapshots if re.fullmatch(SNAPSHOT_RE, k) and (k == explicit if explicit else m <= start_time)
+        k for k, _, m in snapshots if re.fullmatch(SNAPSHOT_RE, k) and (k == explicit if explicit else m <= time_from)
     )
-    return names[-1] if names else never(f"no snapshot {explicit or f'before {start_time}'}")
+    return names[-1] if names else never(f"no snapshot {explicit or f'before {time_from}'}")
 
 
-def select_until(groups, end_time, explicit):
-    # group is saved <= ~1min after its last tx, so first group saved after end_time covers end_time;
+def select_until(groups, time_to, explicit):
+    # group is saved <= ~1min after its last tx, so first group saved after time_to covers time_to;
     # ExtractTx takes offset < until, so the very last tx of that group is excluded -- fine for approx window
     if explicit: return explicit if re.fullmatch(r'[0-9a-f]{16}', explicit) else never(f"bad until {explicit}")
-    ends = sorted(to_n for (_, to_n), _, m in groups if m >= end_time)
+    ends = sorted(to_n for (_, to_n), _, m in groups if m >= time_to)
     return ends[0] if ends else max(to_n for (_, to_n), _, _ in groups)
 
 
-def incident_copy(deploy_context, opt):
-    # opt: from: {app|prefix, kube_context(s), logs_bucket?, dig_bucket?}, to: {kube_context, logs_bucket?},
-    #   start_time, end_time: incident window, iso with tz, e.g. "2026-11-30T12:00:00+02:00";
-    #   snapshot?: snapshot name instead of last before start_time;
-    #   until_offset?: hex offset instead of one derived from end_time (= C4REPLAY_UNTIL);
-    #   dig_pods?: pod name prefix to copy c4dig files of, within the window
-    fr_kube_context, prefix = snapshot_prefix_resolve(with_kube_contexts(deploy_context, opt["from"]))
-    fr_kc = get_kubectl(fr_kube_context)
-    to_kube_context = opt["to"]["kube_context"]
-    to_kc = get_kubectl(to_kube_context)
-    fr_mc, to_mc = s3init(fr_kc), s3init(to_kc)
-    fr_logs_bucket = env_value(fr_kc, "C4S3_LOGS_BUCKET", opt["from"].get("logs_bucket"))
-    to = inc_paths(prefix, env_value(to_kc, "C4S3_LOGS_BUCKET", opt["to"].get("logs_bucket")))
-    start_time, end_time = parse_time(opt["start_time"]), parse_time(opt["end_time"])
-    never_if("start_time > end_time" if start_time > end_time else None)
-    #
+def incident_sides(env, opt):
+    # opt: prefix, from_kube_context, to_kube_context, time_from, time_to: iso with tz, e.g. "2026-11-30T12:00:00+02:00"
+    prefix = opt["prefix"]
+    to = inc_paths(prefix, env["C4S3_LOGS_BUCKET"])
+    fr_mc = s3init(get_kubectl(opt["from_kube_context"]))
+    to_mc = s3init(get_kubectl(opt["to_kube_context"]))
+    time_from, time_to = parse_time(opt["time_from"]), parse_time(opt["time_to"])
+    never_if("time_from > time_to" if time_from > time_to else None)
+    return prefix, to, fr_mc, to_mc, time_from, time_to
+
+
+def incident_copy_replay(env, opt):
+    # opt: as incident_sides;
+    #   snapshot?: snapshot name instead of last before time_from;
+    #   until_offset?: hex offset instead of one derived from time_to (= C4REPLAY_UNTIL)
+    prefix, to, fr_mc, to_mc, time_from, time_to = incident_sides(env, opt)
     fr_snapshots_dir = f"def/{prefix}.snapshots/"
     snapshots = mc_ls(fr_mc, fr_snapshots_dir)
-    snapshot = select_snapshot(snapshots, start_time, opt.get("snapshot"))
+    snapshot = select_snapshot(snapshots, time_from, opt.get("snapshot"))
     snapshot_n = snapshot.split("-")[0]
     #
-    fr_txg_dir = f"logs/{fr_logs_bucket}/{prefix}.txg/"
+    fr_txg_dir = f"logs/{env['C4S3_LOGS_BUCKET']}/{prefix}.txg/"
     groups = [
         (m.groups(), (k, s, tm)) for k, s, tm in mc_ls(fr_mc, fr_txg_dir) for m in [re.fullmatch(TXG_RE, k)] if m
     ]
-    until = select_until([(g, s, tm) for g, (_, s, tm) in groups], end_time, opt.get("until_offset"))
+    until = select_until([(g, s, tm) for g, (_, s, tm) in groups], time_to, opt.get("until_offset"))
     need_groups = [it for (from_n, to_n), it in groups if snapshot_n < to_n and from_n < until]  # as in ExtractTx
     never_if(None if need_groups else "no txg for range (purged?)")
     never_if(None if min(g[0] for g, _ in groups) <= snapshot_n else "txg starts after snapshot (purged?)")
@@ -113,30 +109,31 @@ def incident_copy(deploy_context, opt):
     run_no_die((*to_mc, "mb", f"def/{INC_BUCKET}"))
     copy_missing(fr_mc, fr_snapshots_dir, [it for it in snapshots if it[0] == snapshot], to_mc, to["snapshots"])
     copy_missing(fr_mc, fr_txg_dir, need_groups, to_mc, to["txg"])
-    #
-    dig_pods = opt.get("dig_pods")
-    if dig_pods:
-        fr_dig_bucket = env_value(fr_kc, "C4DIG_BUCKET", opt["from"].get("dig_bucket"))
-        fr_dig_dir = f"logs/{fr_dig_bucket}/pod/"
-        in_window = lambda k: (
-            k.startswith(dig_pods) and
-            (m := re.fullmatch(DIG_RE, k.split("/")[-1])) and
-            start_time <= datetime.strptime(m[1], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc) <= end_time
-        )
-        dig_items = [it for it in mc_ls(fr_mc, fr_dig_dir, recursive=True) if in_window(it[0])]
-        copy_missing(fr_mc, fr_dig_dir, dig_items, to_mc, f'{to["dig"]}pod/')
-    #
     print(json.dumps({
-        "C4REPLAY_KUBE_CONTEXT": to_kube_context, "C4REPLAY_TOPIC_PREFIX": f"{INC_BUCKET}/{prefix}",
+        "C4REPLAY_KUBE_CONTEXT": opt["to_kube_context"], "C4REPLAY_TOPIC_PREFIX": f"{INC_BUCKET}/{prefix}",
         "C4REPLAY_SNAPSHOT": snapshot, "C4REPLAY_UNTIL": until,
     }, indent=2))
 
 
-def incident_purge(opt):
-    # opt: kube_context, prefix, logs_bucket?, older_than?: mc duration like "30d"
-    kc = get_kubectl(opt["kube_context"])
-    mc = s3init(kc)
-    paths = inc_paths(opt["prefix"], env_value(kc, "C4S3_LOGS_BUCKET", opt.get("logs_bucket")))
+def incident_copy_dig(env, opt):
+    # opt: as incident_sides; pods?: pod name prefix filter, default -- all pods c4dig watches (C4DIG_POD_RE);
+    #   prefix is only a namespace on target here, to be purged together with replay data
+    prefix, to, fr_mc, to_mc, time_from, time_to = incident_sides(env, opt)
+    pods = opt.get("pods", "")
+    fr_dig_dir = f"logs/{env['C4DIG_BUCKET']}/pod/"
+    in_window = lambda k: (
+        k.startswith(pods) and
+        (m := re.fullmatch(DIG_RE, k.split("/")[-1])) and
+        time_from <= datetime.strptime(m[1], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc) <= time_to
+    )
+    items = [it for it in mc_ls(fr_mc, fr_dig_dir, recursive=True) if in_window(it[0])]
+    log(f"dig: {len(items)} files, {sum(s for _, s, _ in items)} bytes")
+    copy_missing(fr_mc, fr_dig_dir, items, to_mc, f'{to["dig"]}pod/')
+
+
+def incident_purge(env, opt):
+    # opt: kube_context, prefix, older_than?: mc duration like "30d"
+    mc = s3init(get_kubectl(opt["kube_context"]))
     age = ("--older-than", opt["older_than"]) if opt.get("older_than") else ()
-    for path in paths.values():
+    for path in inc_paths(opt["prefix"], env["C4S3_LOGS_BUCKET"]).values():
         run_no_die((*mc, "rm", "--recursive", "--force", *age, path))
