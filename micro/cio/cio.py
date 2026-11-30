@@ -18,7 +18,7 @@ from contextlib import closing
 
 from threads import TaskQ, daemon
 from cio_client import post_steps, task_kv, log_addr, kafka_addr, ev_topic
-import snapshots as sn, cluster as cl, git, kube_reporter as kr, distribution
+import snapshots as sn, incidents as inc, cluster as cl, git, kube_reporter as kr, distribution
 from cio_preproc import arg_substitute
 from util import run, list_dir, Popen, changing_text, one, read_text, never_if, \
     path_exists, read_json, never, repeat, decode, run_no_die, debug_args, run_text_out, log, \
@@ -290,6 +290,8 @@ def get_step_handlers(env, deploy_context, get_dir, main_q: TaskQ): return {
     "queue": lambda *args: None,
     "snapshot_copy": lambda opt: sn.snapshot_copy(env, kafka_addr(0), opt["from"], opt["to"]),
     "snapshot_make": lambda opt: sn.snapshot_make(deploy_context, opt),
+    "incident_copy": lambda opt: inc.incident_copy(deploy_context, opt),
+    "incident_purge": lambda opt: inc.incident_purge(opt),
     "injection_make": lambda opt: sn.injection_make(
         deploy_context, get_dir(opt["from"]), opt.get("substitute", []), opt["to"]
     ),
