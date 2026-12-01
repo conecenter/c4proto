@@ -214,4 +214,7 @@ def injection_copy(deploy_context, fr, sub, to):
     part = to["part"]
     never_if(part not in ("del","add"))
     wait_no_active_prefix(to_kc, to_prefix)
-    s3put(s3init(to_kc), s3path(f"{to_prefix}.snapshots/.injection.{part}"), injection.encode(), to.get("try_count", 3))
+    to_mc = s3init(to_kc)
+    run_no_die((*to_mc, "mb", s3path(f"{to_prefix}.snapshots")))
+    s3put(to_mc, s3path(f"{to_prefix}.snapshots/.injection.{part}"), injection.encode(), to.get("try_count", 3))
+
