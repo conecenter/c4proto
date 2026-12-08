@@ -260,8 +260,28 @@ final class RIndexUtilImpl(
     var maxSize = 0
     for (buckets <- bucketsGroups) for (i <- buckets.indices)
       maxSize = Math.max(maxSize, st.pairsByBucket(st.start + i).length + buckets(i).values.length)
-    val builder = new RIndexBucketBuilder(this, maxSize)()
-    val hashCodeCache = new HashCodeCache(maxSize)
+    val scratch = takeScratch(maxSize)
+    try executeIn(st, bucketsGroups, scratch.builder(this), scratch.hashCodeCache(maxSize), startedAt)
+    finally releaseScratch(scratch, maxSize)
+  }
+  // arrays allocated anew for each subtask, sized by its biggest bucket, were a large share of the allocation rate
+  private val scratchLocal = new ThreadLocal[IndexingScratch]
+  private val maxScratchCapacity = 1 << 17
+  private def takeScratch(size: Int): IndexingScratch =
+    if(size > maxScratchCapacity) new IndexingScratch(size) else {
+      val kept = Option(scratchLocal.get).filter(_.capacity >= size)
+      scratchLocal.remove() // a nested subtask on this thread gets its own
+      kept.getOrElse(new IndexingScratch(Integer.highestOneBit(Math.max(size, 1) * 2 - 1)))
+    }
+  private def releaseScratch(scratch: IndexingScratch, used: Int): Unit =
+    if(scratch.capacity <= maxScratchCapacity) {
+      scratch.dropRefs(used) // or kept arrays would hold items of old worlds
+      scratchLocal.set(scratch)
+    }
+  private def executeIn(
+    st: IndexingSubTaskImpl, bucketsGroups: Array[Array[RIndexBucket]],
+    builder: RIndexBucketBuilder, hashCodeCache: HashCodeCache, startedAt: Long
+  ): IndexingResult = {
     val kvComparator: Comparator[RIndexPairImpl] = (aPair, bPair) => {
       val kRes = compareByKeys(aPair, bPair)
       if (kRes != 0) kRes else st.valueOperations.compare(aPair.rIndexItem, bPair.rIndexItem, hashCodeCache)
@@ -623,15 +643,36 @@ abstract class RIndexBuildGroupBy {
     }
 }
 
+// scratch arrays of one indexing subtask; the builder and the cache use only their first `size` slots
+final class IndexingScratch(val capacity: Int) {
+  private val hashToK = new Array[Int](1 << (Integer.SIZE - Integer.numberOfLeadingZeros(capacity)))
+  private val keyToHash = new Array[Int](capacity)
+  private val keys = new Array[RIndexKey](capacity)
+  private val keyToV = new Array[Int](capacity)
+  private val values = new Array[RIndexItem](capacity)
+  private val cacheItems = new Array[Product](capacity)
+  private val cacheHashes = new Array[Int](capacity)
+  def builder(util: RIndexUtilImpl): RIndexBucketBuilder =
+    new RIndexBucketBuilder(util)(
+      hashToK, keyToHash, new RIndexBuffer[RIndexKey](keys), keyToV, new RIndexBuffer[RIndexItem](values)
+    )
+  def hashCodeCache(size: Int): HashCodeCache = new HashCodeCache(cacheItems, cacheHashes, size)
+  @SuppressWarnings(Array("org.wartremover.warts.Null"))
+  def dropRefs(used: Int): Unit = {
+    util.Arrays.fill(keys.asInstanceOf[Array[Object]], 0, used, null)
+    util.Arrays.fill(values.asInstanceOf[Array[Object]], 0, used, null)
+    util.Arrays.fill(cacheItems.asInstanceOf[Array[Object]], 0, used, null)
+  }
+}
+
 final class RIndexBucketBuilder(
   util: RIndexUtilImpl,
-  val maxSize: Int,
 )(
-  destHashToK: Array[Int] = new Array(1 << util.getPower(maxSize)),
-  destKeyToHash: Array[Int] = new Array(maxSize),
-  destKeys: RIndexBuffer[RIndexKey] = new RIndexBuffer[RIndexKey](new Array(maxSize)),
-  destKeyToV: Array[Int] = new Array(maxSize),
-  destValues: RIndexBuffer[RIndexItem] = new RIndexBuffer[RIndexItem](new Array(maxSize)),
+  destHashToK: Array[Int],
+  destKeyToHash: Array[Int],
+  destKeys: RIndexBuffer[RIndexKey],
+  destKeyToV: Array[Int],
+  destValues: RIndexBuffer[RIndexItem],
 ){
   def addValue(value: RIndexItem): Unit = destValues.add(value)
   def addValues(bucket: RIndexBucket, start: Int, end: Int): Unit =
