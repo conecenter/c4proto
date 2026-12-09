@@ -16,11 +16,14 @@ case class LZ4DeCompressor() extends DeCompressor with LazyLogging {
 @c4("LZ4RawCompressorApp") final 
 case class LZ4RawCompressor() extends RawCompressor {
   def name: String = "lz4"
-  def compress(data: Array[Byte]): Array[Byte] =
+  def compress(data: Array[Byte]): Array[Byte] = {
+    // the stream allocates two block-sized buffers per call, so a fixed 32 MB block costs 64 MB even for a small body
+    val blockSize = Math.max(64, Math.min(data.length, 32000000))
     FinallyClose(new Buffer) { buffer =>
-      FinallyClose(new LZ4BlockOutputStream(buffer.outputStream(), 32000000)) { lz41 =>
+      FinallyClose(new LZ4BlockOutputStream(buffer.outputStream(), blockSize)) { lz41 =>
         lz41.write(data)
       }
       buffer.readByteArray()
     }
+  }
 }
